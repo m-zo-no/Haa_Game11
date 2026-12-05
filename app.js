@@ -350,16 +350,23 @@ function enterRed() {
   }));
 }
 
-// ── 音声認識：途中結果でも「はあ」なら即正解 ──
+// ── 音声判定：「はあ」に近い聞こえ方なら正解 ──
 
 function isHaa(text) {
-  const normalized = text.normalize("NFKC")
-    .replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60))
-    .replace(/[\s、。！？!?・]+/g, "")
-    .replace(/[ぁー〜~]/g, "あ")
-    .replace(/っ+$/g, "");
+  const kana = text
+    .normalize("NFKC")
+    // 「ハ」「ア」などのカタカナをひらがなにする。
+    .replace(/[ァ-ヶ]/g, c =>
+      String.fromCharCode(c.charCodeAt(0) - 0x60)
+    )
+    // 空白や句読点は判定に含めない。
+    .replace(/[\s、。,.!?！？・…]+/g, "")
+    // 「は」や「はは」が漢字に変換された場合も受け入れる。
+    .replace(/[歯葉刃]/g, "は")
+    .replace(/母/g, "はは");
 
-  return /^はあ+$/.test(normalized);
+  // 「は」「はは」「はあ」「はぁ」「はー」「はあっ」など。
+  return /^は[はあぁー〜～~っ]*$/.test(kana);
 }
 
 function offerListen(message) {
@@ -386,7 +393,7 @@ function startListening() {
     rec.lang = "ja-JP";
     rec.continuous = false;
 
-    // 変更点①：発話が終わる前の途中結果も受け取る。
+    // 話し終わって文字が確定する前の候補も受け取る。
     rec.interimResults = true;
     rec.maxAlternatives = 3;
 
@@ -402,7 +409,7 @@ function startListening() {
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const result = event.results[i];
 
-        // 変更点②：isFinal を待たず、届いた候補をすぐに判定する。
+        // 途中結果でも、一つでも候補が合えばすぐ正解。
         for (let j = 0; j < result.length; j++) {
           const text = result[j].transcript || "";
           if (j === 0 && text) lastHeard = text;
@@ -492,7 +499,7 @@ function throwConfetti(count) {
   const h = canvas.height = window.innerHeight;
   const colors = ["#f65597", "#4fbde5", "#ffca41", "#5ecd8f", "#ac7ef2"];
 
-  // 一部を最初から画面内に置き、正解した瞬間から紙吹雪を見せる。
+  // 最初の描画から紙吹雪が見えるように、一部を画面内に置く。
   const bits = Array.from({ length: count }, (_, i) => ({
     x: Math.random() * w,
     y: (Math.random() * 0.55 - 0.15) * h,
@@ -522,7 +529,7 @@ function throwConfetti(count) {
 }
 
 function correct() {
-  // 途中結果と確定結果の両方が届いても、正解は1回だけ。
+  // 複数の認識結果が届いても、正解は1回だけ。
   if (state !== "red") return;
   state = "correct";
 
@@ -634,7 +641,7 @@ async function startGame() {
   setStatus("カメラを つないでいます");
 
   try {
-    // ここではカメラのみ。マイクは赤い画面で音声認識が使用する。
+    // カメラは表情判定用。マイクは赤い画面で音声認識が使用する。
     const cameraStream = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: "user",

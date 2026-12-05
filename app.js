@@ -6,14 +6,18 @@ const word = $("word");
 const meter = $("meter");
 const status = $("status");
 const listenButton = $("listen");
+
 const SpeechRecognition =
   window.SpeechRecognition || window.webkitSpeechRecognition;
 
 const FACE_ASSETS =
   "https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/";
+
 const BASELINE_MS = 5000;
 const HOLD_MS = 2000;
 const MAX_GAP_MS = 250;
+
+// 正解音・紙吹雪を出したあと、次のお題に進むまでの時間。
 const RESULT_MS = 1500;
 
 const TASKS = {
@@ -27,8 +31,8 @@ const TASKS = {
   },
   surprise: {
     title: "たいへん びっくり！",
-    hint: "<ruby>目<rt>め</rt></ruby>を すこし <ruby>大<rt>おお</rt></ruby>きく<br>" +
-          "または まゆげを <ruby>上<rt>あ</rt></ruby>げてね"
+    hint: "<ruby>目<rt>め</rt></ruby>を すこし 大きく<br>" +
+          "または まゆげを 上げてね"
   }
 };
 
@@ -41,6 +45,7 @@ let recognition = null;
 let frameId = 0;
 let resultTimer = 0;
 let audio = null;
+let confettiId = 0;
 
 let order = [];
 let index = 0;
@@ -53,6 +58,8 @@ let holdAt = null;
 let needRelease = false;
 let lastVideoTime = -1;
 let videoAdvancedAt = 0;
+
+// ── 画面表示 ──
 
 function show(screen) {
   for (const name of ["title", "game", "done", "error"]) {
@@ -69,6 +76,21 @@ function setWord(text, className = "") {
   word.className = className ? `word ${className}` : "word";
 }
 
+function speechCheck(text) {
+  let line = $("speech-check");
+
+  if (!line && text) {
+    line = document.createElement("p");
+    line.id = "speech-check";
+    status.insertAdjacentElement("afterend", line);
+  }
+
+  if (line) {
+    line.hidden = !text;
+    line.textContent = text ? `音声チェック：${text}` : "";
+  }
+}
+
 function shuffledTasks() {
   const values = Object.keys(TASKS);
   for (let i = values.length - 1; i > 0; i--) {
@@ -78,19 +100,23 @@ function shuffledTasks() {
   return values;
 }
 
-function closeMesh(mesh) {
-  if (mesh) {
-    Promise.resolve().then(() => mesh.close()).catch(console.warn);
-  }
-}
+// ── 停止・片付け ──
 
 function stopRecognition() {
   const old = recognition;
   recognition = null;
+  listenButton.hidden = true;
+
   if (old) {
+    old.onstart = old.onresult = old.onerror = old.onend = null;
     try { old.abort(); } catch (_) {}
   }
-  listenButton.hidden = true;
+}
+
+function closeMesh(mesh) {
+  if (mesh) {
+    Promise.resolve().then(() => mesh.close()).catch(console.warn);
+  }
 }
 
 function cleanup() {
@@ -98,11 +124,13 @@ function cleanup() {
   cancelAnimationFrame(frameId);
   clearTimeout(resultTimer);
   stopRecognition();
+  speechCheck("");
 
   const oldMesh = faceMesh;
   const pending = detectionJob;
   faceMesh = null;
   detectionJob = null;
+
   if (pending) {
     pending.then(() => closeMesh(oldMesh), () => closeMesh(oldMesh));
   } else {
@@ -127,6 +155,8 @@ function goTitle() {
   show("title");
 }
 
+// ── 表情の測定 ──
+
 function faceMetrics(points, w, h) {
   const ax = points[33].x * w;
   const ay = points[33].y * h;
@@ -141,26 +171,34 @@ function faceMetrics(points, w, h) {
   function xy(i) {
     const x = points[i].x * w - ax;
     const y = points[i].y * h - ay;
-    return [(x * ux + y * uy) / scale, (-x * uy + y * ux) / scale];
+    return [
+      (x * ux + y * uy) / scale,
+      (-x * uy + y * ux) / scale
+    ];
   }
 
   const y = i => xy(i)[1];
 
   function eye(a, b, c, d, e, f) {
-    const span = Math.max(Math.abs(xy(a)[0] - xy(b)[0]), .01);
-    return (Math.abs(y(c) - y(d)) + Math.abs(y(e) - y(f))) / (2 * span);
+    const span = Math.max(Math.abs(xy(a)[0] - xy(b)[0]), 0.01);
+    return (Math.abs(y(c) - y(d)) + Math.abs(y(e) - y(f))) /
+      (2 * span);
   }
 
   const left = eye(33, 133, 160, 144, 158, 153);
   const right = eye(362, 263, 385, 380, 387, 373);
-  const brow = ((y(33) + y(133)) / 2 - y(105) +
-                (y(362) + y(263)) / 2 - y(334)) / 2;
-  const nose = y(2);
+  const brow = (
+    (y(33) + y(133)) / 2 - y(105) +
+    (y(362) + y(263)) / 2 - y(334)
+  ) / 2;
 
   return [
-    nose - y(61), nose - y(291),
+    y(2) - y(61),
+    y(2) - y(291),
     Math.abs(xy(291)[0] - xy(61)[0]),
-    left, right, brow
+    left,
+    right,
+    brow
   ];
 }
 
@@ -168,7 +206,9 @@ function medianMetrics(rows) {
   return rows[0].map((_, column) => {
     const values = rows.map(row => row[column]).sort((a, b) => a - b);
     const mid = Math.floor(values.length / 2);
-    return values.length % 2 ? values[mid] : (values[mid - 1] + values[mid]) / 2;
+    return values.length % 2
+      ? values[mid]
+      : (values[mid - 1] + values[mid]) / 2;
   });
 }
 
@@ -178,32 +218,25 @@ function faceMatches(task, current, base) {
 
   if (task === "smile") {
     const lift = (cl - bcl + cr - bcr) / 2;
-    const wider = width / Math.max(bwidth, .01);
-    return (lift >= .015 && wider >= 1.03) ||
-           (lift >= .005 && wider >= 1.10);
+    const wider = width / Math.max(bwidth, 0.01);
+    return (lift >= 0.015 && wider >= 1.03) ||
+           (lift >= 0.005 && wider >= 1.10);
   }
 
-  const lr = left / Math.max(bleft, .01);
-  const rr = right / Math.max(bright, .01);
+  const lr = left / Math.max(bleft, 0.01);
+  const rr = right / Math.max(bright, 0.01);
   const average = (lr + rr) / 2;
 
   if (task === "sad") {
-    return Math.min(lr, rr) >= .24 && average <= .83 && Math.max(lr, rr) <= .93;
+    return Math.min(lr, rr) >= 0.24 &&
+      average <= 0.83 && Math.max(lr, rr) <= 0.93;
   }
 
   return (average >= 1.14 && Math.min(lr, rr) >= 1.02) ||
-         (brow - bbrow >= .017 && Math.min(lr, rr) >= .80);
+         (brow - bbrow >= 0.017 && Math.min(lr, rr) >= 0.80);
 }
 
-function isHaa(text) {
-  const normalized = text.normalize("NFKC")
-    .replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60))
-    .replace(/[\s、。！？!?・]+/g, "")
-    .replace(/[ぁー〜~]/g, "あ")
-    .replace(/っ+$/g, "");
-
-  return /^はあ+$/.test(normalized);
-}
+// ── お題と表情の進行 ──
 
 function showQuestion(release) {
   state = "play";
@@ -211,6 +244,7 @@ function showQuestion(release) {
   recent = [];
   holdAt = null;
   previousAt = null;
+  speechCheck("");
 
   const task = TASKS[order[index]];
   $("round").textContent = `おだい ${index + 1} / ${order.length}`;
@@ -218,7 +252,11 @@ function showQuestion(release) {
   $("hint").innerHTML = task.hint;
   setWord("はあ");
   meter.value = 0;
-  setStatus(release ? "いちど ふつうの かおに もどそう" : "おだいの かおを つくろう");
+  setStatus(
+    release
+      ? "いちど ふつうの かおに もどそう"
+      : "おだいの かおを つくろう"
+  );
 }
 
 function processFace(raw, now) {
@@ -270,11 +308,16 @@ function processFace(raw, now) {
 
   recent.push(raw);
   if (recent.length > 3) recent.shift();
+
   const match = faceMatches(order[index], medianMetrics(recent), baseline);
 
   if (needRelease) {
     if (!match) needRelease = false;
-    setStatus(needRelease ? "いちど ふつうの かおに もどそう" : "おだいの かおを つくろう");
+    setStatus(
+      needRelease
+        ? "いちど ふつうの かおに もどそう"
+        : "おだいの かおを つくろう"
+    );
     return;
   }
 
@@ -300,10 +343,23 @@ function enterRed() {
   setStatus("マイクを じゅんび中…");
 
   const token = session;
-  // 赤い画面に切り替わったあとで、音声認識を開始する。
   requestAnimationFrame(() => requestAnimationFrame(() => {
-    if (session === token && state === "red" && !recognition) startListening();
+    if (session === token && state === "red" && !recognition) {
+      startListening();
+    }
   }));
+}
+
+// ── 音声認識：途中結果でも「はあ」なら即正解 ──
+
+function isHaa(text) {
+  const normalized = text.normalize("NFKC")
+    .replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60))
+    .replace(/[\s、。！？!?・]+/g, "")
+    .replace(/[ぁー〜~]/g, "あ")
+    .replace(/っ+$/g, "");
+
+  return /^はあ+$/.test(normalized);
 }
 
 function offerListen(message) {
@@ -315,45 +371,61 @@ function offerListen(message) {
 function startListening() {
   if (state !== "red") return;
   stopRecognition();
+  speechCheck("聞き取りの開始待ち");
 
   const token = session;
   let rec;
+  let lastHeard = "";
+
   const current = () =>
     token === session && state === "red" && recognition === rec;
 
   try {
-    rec = createSpeechWithLog();
+    rec = new SpeechRecognition();
+    recognition = rec;
     rec.lang = "ja-JP";
     rec.continuous = false;
-    rec.interimResults = false;
+
+    // 変更点①：発話が終わる前の途中結果も受け取る。
+    rec.interimResults = true;
     rec.maxAlternatives = 3;
-    recognition = rec;
 
     rec.onstart = () => {
-      if (current()) setStatus("いま！「はあ」と いってね");
+      if (!current()) return;
+      setStatus("いま！「はあ」と いってね");
+      speechCheck("聞き取り中");
     };
 
     rec.onresult = event => {
       if (!current()) return;
+
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const result = event.results[i];
-        if (!result.isFinal) continue;
+
+        // 変更点②：isFinal を待たず、届いた候補をすぐに判定する。
         for (let j = 0; j < result.length; j++) {
-          if (isHaa(result[j].transcript)) {
+          const text = result[j].transcript || "";
+          if (j === 0 && text) lastHeard = text;
+
+          if (isHaa(text)) {
             correct();
             return;
           }
         }
       }
+
+      if (lastHeard) speechCheck(`聞こえたことば：「${lastHeard}」`);
     };
 
     rec.onerror = event => {
       if (!current()) return;
+      const reason = event.error;
       stopRecognition();
+      speechCheck(`エラー：${reason}`);
 
-      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
-        offerListen("ボタンを おしてね。うごかないときは Safariのマイクや音声認識の設定を確認してね。");
-      } else if (event.error === "network") {
+      if (reason === "not-allowed" || reason === "service-not-allowed") {
+        offerListen("マイクの許可を確認して、ボタンを おしてね。");
+      } else if (reason === "network") {
         offerListen("音声認識につながりません。通信を確認して、もういちど。");
       } else {
         offerListen("ききとれなかったよ。ボタンを おして、もういちど。");
@@ -363,6 +435,11 @@ function startListening() {
     rec.onend = () => {
       if (!current()) return;
       recognition = null;
+      speechCheck(
+        lastHeard
+          ? `聞こえたことば：「${lastHeard}」`
+          : "文字が返らずに終了"
+      );
       offerListen("ききとれなかったよ。ボタンを おして、もういちど。");
     };
 
@@ -370,30 +447,33 @@ function startListening() {
   } catch (error) {
     console.warn(error);
     stopRecognition();
+    speechCheck(`開始できませんでした：${error.name || "不明"}`);
     offerListen("ボタンを おしてから「はあ」と いってね。");
   }
 }
 
+// ── 正解音と紙吹雪 ──
+
 function unlockSound() {
   try {
-    const AudioContext = window.AudioContext || window.webkitAudioContext;
-    if (!AudioContext) return;
-    if (!audio) audio = new AudioContext();
+    const Audio = window.AudioContext || window.webkitAudioContext;
+    if (!Audio) return;
+    if (!audio) audio = new Audio();
     audio.resume().catch(() => {});
   } catch (_) {}
 }
 
 function playNotes(notes) {
   if (!audio || audio.state !== "running") return;
-  let when = audio.currentTime + .02;
+  let when = audio.currentTime;
 
   for (const [hz, duration] of notes) {
     const tone = audio.createOscillator();
     const gain = audio.createGain();
-    tone.frequency.value = hz;
+    tone.frequency.setValueAtTime(hz, when);
     gain.gain.setValueAtTime(0, when);
-    gain.gain.linearRampToValueAtTime(.13, when + .012);
-    gain.gain.exponentialRampToValueAtTime(.001, when + duration);
+    gain.gain.linearRampToValueAtTime(0.13, when + 0.012);
+    gain.gain.exponentialRampToValueAtTime(0.001, when + duration);
     tone.connect(gain);
     gain.connect(audio.destination);
     tone.start(when);
@@ -401,8 +481,6 @@ function playNotes(notes) {
     when += duration;
   }
 }
-
-let confettiId = 0;
 
 function throwConfetti(count) {
   cancelAnimationFrame(confettiId);
@@ -413,9 +491,11 @@ function throwConfetti(count) {
   const w = canvas.width = window.innerWidth;
   const h = canvas.height = window.innerHeight;
   const colors = ["#f65597", "#4fbde5", "#ffca41", "#5ecd8f", "#ac7ef2"];
+
+  // 一部を最初から画面内に置き、正解した瞬間から紙吹雪を見せる。
   const bits = Array.from({ length: count }, (_, i) => ({
     x: Math.random() * w,
-    y: -Math.random() * h * .4,
+    y: (Math.random() * 0.55 - 0.15) * h,
     vx: Math.random() * 140 - 70,
     vy: 120 + Math.random() * 260,
     color: colors[i % colors.length]
@@ -426,25 +506,37 @@ function throwConfetti(count) {
     const t = (now - start) / 1000;
     ctx.clearRect(0, 0, w, h);
     if (t >= 2.1) return;
+
     for (const bit of bits) {
       ctx.fillStyle = bit.color;
-      ctx.fillRect(bit.x + bit.vx * t, bit.y + bit.vy * t + 85 * t * t, 8, 11);
+      ctx.fillRect(
+        bit.x + bit.vx * t,
+        bit.y + bit.vy * t + 85 * t * t,
+        8, 11
+      );
     }
     confettiId = requestAnimationFrame(draw);
   }
-  confettiId = requestAnimationFrame(draw);
+
+  draw(start);
 }
 
 function correct() {
-  stopRecognition();
+  // 途中結果と確定結果の両方が届いても、正解は1回だけ。
+  if (state !== "red") return;
   state = "correct";
+
+  stopRecognition();
+  speechCheck("");
   setWord("はあ", "correct");
   setStatus("ピンポン！ せいかい！");
-  playNotes([[659, .12], [880, .14], [1047, .32]]);
+
+  playNotes([[659, 0.12], [880, 0.14], [1047, 0.32]]);
   throwConfetti(120);
 
   resultTimer = setTimeout(() => {
     index++;
+
     if (index < order.length) {
       showQuestion(true);
       return;
@@ -454,10 +546,12 @@ function correct() {
     state = "done";
     $("score").textContent = `${order.length} / ${order.length} CLEAR!`;
     show("done");
-    playNotes([[523, .14], [659, .14], [784, .14], [1047, .55]]);
+    playNotes([[523, 0.14], [659, 0.14], [784, 0.14], [1047, 0.55]]);
     throwConfetti(240);
   }, RESULT_MS);
 }
+
+// ── カメラとゲーム開始 ──
 
 function scheduleFrame(token) {
   if (session === token) {
@@ -469,7 +563,9 @@ async function trackFrame(token) {
   if (session !== token) return;
 
   const now = performance.now();
-  const changed = video.readyState >= 2 && video.currentTime !== lastVideoTime;
+  const changed =
+    video.readyState >= 2 && video.currentTime !== lastVideoTime;
+
   if (changed) {
     lastVideoTime = video.currentTime;
     videoAdvancedAt = now;
@@ -478,15 +574,18 @@ async function trackFrame(token) {
   if (state === "baseline" || state === "play") {
     if (!changed && now - videoAdvancedAt > MAX_GAP_MS) {
       processFace(null, now);
+
       if (now - videoAdvancedAt >= 12000) {
-        fail("カメラ映像を取得できません。Safariのカメラ設定を確認してください。");
+        fail("カメラ映像を取得できません。カメラの設定を確認してください。");
         return;
       }
     }
 
     if (changed) {
       const job = Promise.resolve().then(() => {
-        if (session === token && faceMesh) return faceMesh.send({ image: video });
+        if (session === token && faceMesh) {
+          return faceMesh.send({ image: video });
+        }
       });
       detectionJob = job;
 
@@ -495,7 +594,7 @@ async function trackFrame(token) {
       } catch (error) {
         console.warn(error);
         if (session === token) {
-          fail("顔の判定を続けられませんでした。ページを開き直して、もういちど試してください。");
+          fail("顔の判定を続けられませんでした。ページを開き直してください。");
         }
         return;
       } finally {
@@ -513,11 +612,11 @@ async function startGame() {
   const token = session;
 
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-    fail("カメラを使うには、iPadのSafariから HTTPS のページを開いてください。");
+    fail("カメラを使うには HTTPS のページを開いてください。");
     return;
   }
   if (!SpeechRecognition) {
-    fail("このブラウザでは音声認識を使えません。iPadのSafariでページを開いてください。");
+    fail("このブラウザでは音声認識を使えません。iPadではSafariで開いてください。");
     return;
   }
   if (typeof window.FaceMesh !== "function") {
@@ -535,9 +634,13 @@ async function startGame() {
   setStatus("カメラを つないでいます");
 
   try {
-    // 音声入力は赤い画面になってから Safari の音声認識で開始する。
+    // ここではカメラのみ。マイクは赤い画面で音声認識が使用する。
     const cameraStream = await navigator.mediaDevices.getUserMedia({
-      video: { facingMode: "user", width: { ideal: 640 }, height: { ideal: 480 } },
+      video: {
+        facingMode: "user",
+        width: { ideal: 640 },
+        height: { ideal: 480 }
+      },
       audio: false
     });
 
@@ -553,19 +656,26 @@ async function startGame() {
 
     setStatus("かおの 判定を じゅんびしています");
 
-    const mesh = new window.FaceMesh({ locateFile: file => FACE_ASSETS + file });
+    const mesh = new window.FaceMesh({
+      locateFile: file => FACE_ASSETS + file
+    });
     faceMesh = mesh;
     mesh.setOptions({
       maxNumFaces: 1,
       refineLandmarks: false,
-      minDetectionConfidence: .55,
-      minTrackingConfidence: .55
+      minDetectionConfidence: 0.55,
+      minTrackingConfidence: 0.55
     });
 
     mesh.onResults(result => {
-      if (token !== session || (state !== "baseline" && state !== "play")) return;
+      if (token !== session || (state !== "baseline" && state !== "play")) {
+        return;
+      }
+
       const points = result.multiFaceLandmarks?.[0];
-      const raw = points ? faceMetrics(points, video.videoWidth, video.videoHeight) : null;
+      const raw = points
+        ? faceMetrics(points, video.videoWidth, video.videoHeight)
+        : null;
       processFace(raw, performance.now());
     });
 
@@ -594,19 +704,21 @@ async function startGame() {
   } catch (error) {
     if (token !== session) return;
     console.error(error);
-
-    if (error.name === "NotAllowedError") {
-      fail("カメラを使えません。Safariのこのサイトのカメラ設定を確認してください。");
-    } else {
-      fail("カメラまたは顔の判定を準備できませんでした。通信とカメラの状態を確認してください。");
-    }
+    fail(
+      error.name === "NotAllowedError"
+        ? "カメラを使えません。このサイトのカメラ設定を確認してください。"
+        : "カメラまたは顔の判定を準備できませんでした。通信とカメラの状態を確認してください。"
+    );
   }
 }
+
+// ── ボタン ──
 
 $("start").addEventListener("click", startGame);
 $("retry").addEventListener("click", startGame);
 $("back").addEventListener("click", goTitle);
 $("again").addEventListener("click", goTitle);
+
 listenButton.addEventListener("click", () => {
   unlockSound();
   startListening();
@@ -615,31 +727,3 @@ listenButton.addEventListener("click", () => {
 window.addEventListener("pagehide", () => {
   if (state !== "title") goTitle();
 });
-function createSpeechWithLog() {
-  const rec = new SpeechRecognition();
-  let line = document.getElementById("speech-check");
-  if (!line) {
-    line = document.createElement("p");
-    line.id = "speech-check";
-    status.insertAdjacentElement("afterend", line);
-  }
-
-  const show = text => { line.textContent = "音声チェック：" + text; };
-  let outcome = false;
-  show("聞き取りの開始待ち");
-
-  rec.addEventListener("start", () => show("聞き取り中。今「はあ」と言ってね"));
-  rec.addEventListener("result", event => {
-    outcome = true;
-    const text = event.results[event.resultIndex]?.[0]?.transcript ?? "";
-    show(`Safariが返した文字：「${text}」`);
-  });
-  rec.addEventListener("error", event => {
-    outcome = true;
-    show(`エラー：${event.error}`);
-  });
-  rec.addEventListener("end", () => {
-    if (!outcome) show("文字もエラーも返らずに終了");
-  });
-  return rec;
-}

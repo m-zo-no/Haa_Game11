@@ -615,3 +615,31 @@ listenButton.addEventListener("click", () => {
 window.addEventListener("pagehide", () => {
   if (state !== "title") goTitle();
 });
+function createSpeechWithLog() {
+  const rec = new SpeechRecognition();
+  let line = document.getElementById("speech-check");
+  if (!line) {
+    line = document.createElement("p");
+    line.id = "speech-check";
+    status.insertAdjacentElement("afterend", line);
+  }
+
+  const show = text => { line.textContent = "音声チェック：" + text; };
+  let outcome = false;
+  show("聞き取りの開始待ち");
+
+  rec.addEventListener("start", () => show("聞き取り中。今「はあ」と言ってね"));
+  rec.addEventListener("result", event => {
+    outcome = true;
+    const text = event.results[event.resultIndex]?.[0]?.transcript ?? "";
+    show(`Safariが返した文字：「${text}」`);
+  });
+  rec.addEventListener("error", event => {
+    outcome = true;
+    show(`エラー：${event.error}`);
+  });
+  rec.addEventListener("end", () => {
+    if (!outcome) show("文字もエラーも返らずに終了");
+  });
+  return rec;
+}

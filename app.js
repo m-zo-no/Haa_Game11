@@ -322,7 +322,7 @@ function startListening() {
     token === session && state === "red" && recognition === rec;
 
   try {
-    rec = new SpeechRecognition();
+    rec = createSpeechWithLog();
     rec.lang = "ja-JP";
     rec.continuous = false;
     rec.interimResults = false;

@@ -4,11 +4,17 @@ const $ = id => document.getElementById(id);
 const video = $("video");
 const word = $("word");
 const meter = $("meter");
-const status = $("status");
+const statusLine = $("status");
 const listenButton = $("listen");
 
-const SpeechRecognition =
+const SpeechAPI =
   window.SpeechRecognition || window.webkitSpeechRecognition;
+const AudioAPI = window.AudioContext || window.webkitAudioContext;
+
+// iPadが「デスクトップ用Webサイト」を表示している場合も対象にする。
+const IS_IPAD =
+  /iPad/i.test(navigator.userAgent) ||
+  (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1);
 
 const FACE_ASSETS =
   "https://cdn.jsdelivr.net/npm/@mediapipe/face_mesh@0.4.1633559619/";
@@ -16,9 +22,12 @@ const FACE_ASSETS =
 const BASELINE_MS = 5000;
 const HOLD_MS = 2000;
 const MAX_GAP_MS = 250;
-
-// 正解音・紙吹雪を出したあと、次のお題に進むまでの時間。
 const RESULT_MS = 1500;
+
+// iPadの即時判定設定
+const VOICE_HOLD_MS = 60;       // この時間だけ音が続けば正解
+const MIN_VOICE_RMS = 0.012;    // 小さな機械ノイズを無視する下限
+const NOISE_RATIO = 2.5;        // 周囲の音の何倍で反応するか
 
 const TASKS = {
   smile: {
@@ -31,21 +40,25 @@ const TASKS = {
   },
   surprise: {
     title: "たいへん びっくり！",
-    hint: "<ruby>目<rt>め</rt></ruby>を すこし 大きく<br>" +
-          "または まゆげを 上げてね"
+    hint: "<ruby>目<rt>め</rt></ruby>を すこし 大きく<br>または まゆげを 上げてね"
   }
 };
 
 let state = "title";
 let session = 0;
 let stream = null;
-let faceMesh = null;
-let detectionJob = null;
-let recognition = null;
-let frameId = 0;
-let resultTimer = 0;
+let mesh = null;
+let meshJob = null;
+let rec = null;
 let audio = null;
+let source = null;
+let analyser = null;
+let wave = null;
+
+let frameId = 0;
+let voiceFrameId = 0;
 let confettiId = 0;
+let resultTimer = 0;
 
 let order = [];
 let index = 0;
@@ -59,16 +72,20 @@ let needRelease = false;
 let lastVideoTime = -1;
 let videoAdvancedAt = 0;
 
+let roomNoise = 0.005;
+let voiceAt = null;
+let lastVoiceFrame = null;
+
 // ── 画面表示 ──
 
 function show(screen) {
-  for (const name of ["title", "game", "done", "error"]) {
-    $(name).hidden = name !== screen;
+  for (const id of ["title", "game", "done", "error"]) {
+    $(id).hidden = id !== screen;
   }
 }
 
 function setStatus(text) {
-  if (status.textContent !== text) status.textContent = text;
+  if (statusLine.textContent !== text) statusLine.textContent = text;
 }
 
 function setWord(text, className = "") {
@@ -78,64 +95,87 @@ function setWord(text, className = "") {
 
 function speechCheck(text) {
   let line = $("speech-check");
-
   if (!line && text) {
     line = document.createElement("p");
     line.id = "speech-check";
-    status.insertAdjacentElement("afterend", line);
+    statusLine.insertAdjacentElement("afterend", line);
   }
-
   if (line) {
     line.hidden = !text;
     line.textContent = text ? `音声チェック：${text}` : "";
   }
 }
 
-function shuffledTasks() {
-  const values = Object.keys(TASKS);
-  for (let i = values.length - 1; i > 0; i--) {
-    const j = Math.floor(Math.random() * (i + 1));
-    [values[i], values[j]] = [values[j], values[i]];
-  }
-  return values;
+function offerListen(message) {
+  setStatus(message);
+  listenButton.textContent = "マイクを はじめる";
+  listenButton.hidden = false;
 }
 
-// ── 停止・片付け ──
+function shuffledTasks() {
+  const list = Object.keys(TASKS);
+  for (let i = list.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    [list[i], list[j]] = [list[j], list[i]];
+  }
+  return list;
+}
+
+// ── 音声と停止処理 ──
+
+function unlockAudio() {
+  try {
+    if (!audio && AudioAPI) {
+      audio = new AudioAPI({ latencyHint: "interactive" });
+    }
+    if (audio && audio.state !== "running") {
+      return audio.resume().catch(() => {});
+    }
+  } catch (error) {
+    console.warn(error);
+  }
+  return Promise.resolve();
+}
 
 function stopRecognition() {
-  const old = recognition;
-  recognition = null;
+  const old = rec;
+  rec = null;
   listenButton.hidden = true;
-
-  if (old) {
-    old.onstart = old.onresult = old.onerror = old.onend = null;
-    try { old.abort(); } catch (_) {}
-  }
+  if (!old) return;
+  old.onstart = old.onresult = old.onerror = old.onend = null;
+  try { old.abort(); } catch (_) {}
 }
 
-function closeMesh(mesh) {
-  if (mesh) {
-    Promise.resolve().then(() => mesh.close()).catch(console.warn);
-  }
+function closeMesh(old) {
+  if (old) Promise.resolve().then(() => old.close()).catch(console.warn);
 }
 
 function cleanup() {
   session++;
   cancelAnimationFrame(frameId);
+  cancelAnimationFrame(voiceFrameId);
+  cancelAnimationFrame(confettiId);
   clearTimeout(resultTimer);
   stopRecognition();
   speechCheck("");
 
-  const oldMesh = faceMesh;
-  const pending = detectionJob;
-  faceMesh = null;
-  detectionJob = null;
+  const canvas = $("confetti");
+  canvas.getContext("2d")?.clearRect(0, 0, canvas.width, canvas.height);
 
+  const old = mesh;
+  const pending = meshJob;
+  mesh = null;
+  meshJob = null;
   if (pending) {
-    pending.then(() => closeMesh(oldMesh), () => closeMesh(oldMesh));
+    pending.then(() => closeMesh(old), () => closeMesh(old));
   } else {
-    closeMesh(oldMesh);
+    closeMesh(old);
   }
+
+  if (source) source.disconnect();
+  if (analyser) analyser.disconnect();
+  source = analyser = wave = null;
+  voiceAt = lastVoiceFrame = null;
 
   if (stream) stream.getTracks().forEach(track => track.stop());
   stream = null;
@@ -155,7 +195,155 @@ function goTitle() {
   show("title");
 }
 
-// ── 表情の測定 ──
+// ── iPad：音を文字にせず、音量を直接判定 ──
+
+function prepareVolumeInput() {
+  source = audio.createMediaStreamSource(stream);
+  analyser = audio.createAnalyser();
+  analyser.fftSize = 1024;
+  wave = new Float32Array(analyser.fftSize);
+  source.connect(analyser);
+
+  // マイクはスピーカーにつながない。自分の声は再生されない。
+  roomNoise = 0.005;
+  voiceAt = lastVoiceFrame = null;
+}
+
+function readVolume() {
+  analyser.getFloatTimeDomainData(wave);
+  let sum = 0;
+  for (let i = 0; i < wave.length; i++) sum += wave[i] * wave[i];
+  return Math.sqrt(sum / wave.length);
+}
+
+function monitorVolume(token, now) {
+  if (token !== session || !analyser) return;
+
+  if (audio.state === "running") {
+    const level = readVolume();
+
+    if (state === "baseline" || state === "play") {
+      // 赤くなる前に部屋の音量を推定する。
+      // 一時的な物音で判定のハードルが跳ね上がらないようにする。
+      const limited = Math.min(level, roomNoise * 2 + 0.003);
+      roomNoise = Math.max(0.001, roomNoise * 0.97 + limited * 0.03);
+    }
+
+    if (state === "red") {
+      if (!listenButton.hidden) {
+        listenButton.hidden = true;
+        setStatus("いま！「はあ」と いってね");
+      }
+
+      const threshold = Math.max(MIN_VOICE_RMS, roomNoise * NOISE_RATIO);
+
+      // 画面が止まっていた時間を「声が続いた時間」に含めない。
+      if (lastVoiceFrame === null || now - lastVoiceFrame > 150) {
+        voiceAt = null;
+      }
+      lastVoiceFrame = now;
+
+      if (level >= threshold) {
+        if (voiceAt === null) voiceAt = now;
+        if (now - voiceAt >= VOICE_HOLD_MS) correct();
+      } else {
+        voiceAt = null;
+      }
+    } else {
+      voiceAt = lastVoiceFrame = null;
+    }
+  } else if (state === "red") {
+    voiceAt = lastVoiceFrame = null;
+    if (listenButton.hidden) {
+      offerListen("ボタンを おして、マイクを はじめてね");
+    }
+  }
+
+  if (token === session) {
+    voiceFrameId = requestAnimationFrame(t => monitorVolume(token, t));
+  }
+}
+
+// ── Macなど：文字による音声認識 ──
+
+function isHaa(text) {
+  const kana = text.normalize("NFKC")
+    .replace(/[ァ-ヶ]/g, c => String.fromCharCode(c.charCodeAt(0) - 0x60))
+    .replace(/[\s、。,.!?！？・…]+/g, "")
+    .replace(/[歯葉刃]/g, "は")
+    .replace(/母/g, "はは");
+
+  return /^は[はあぁー〜～~っ]*$/.test(kana);
+}
+
+function startRecognition() {
+  if (state !== "red" || IS_IPAD) return;
+  stopRecognition();
+  const token = session;
+  let current;
+  let lastHeard = "";
+
+  const active = () =>
+    token === session && state === "red" && rec === current;
+
+  try {
+    current = new SpeechAPI();
+    rec = current;
+    current.lang = "ja-JP";
+    current.continuous = false;
+    current.interimResults = true;
+    current.maxAlternatives = 3;
+
+    current.onstart = () => {
+      if (!active()) return;
+      setStatus("いま！「はあ」と いってね");
+      speechCheck("聞き取り中");
+    };
+
+    current.onresult = event => {
+      if (!active()) return;
+      for (let i = event.resultIndex; i < event.results.length; i++) {
+        const result = event.results[i];
+        for (let j = 0; j < result.length; j++) {
+          const text = result[j].transcript || "";
+          if (j === 0 && text) lastHeard = text;
+          if (isHaa(text)) {
+            correct();
+            return;
+          }
+        }
+      }
+      if (lastHeard) speechCheck(`聞こえたことば：「${lastHeard}」`);
+    };
+
+    current.onerror = event => {
+      if (!active()) return;
+      stopRecognition();
+      speechCheck(`エラー：${event.error}`);
+      offerListen(
+        event.error === "not-allowed" || event.error === "service-not-allowed"
+          ? "マイクの許可を確認して、ボタンを おしてね。"
+          : "ききとれなかったよ。ボタンを おして、もういちど。"
+      );
+    };
+
+    current.onend = () => {
+      if (!active()) return;
+      rec = null;
+      speechCheck(lastHeard ? `聞こえたことば：「${lastHeard}」` : "文字が返らずに終了");
+      offerListen("ききとれなかったよ。ボタンを おして、もういちど。");
+    };
+
+    speechCheck("聞き取りの開始待ち");
+    current.start();
+  } catch (error) {
+    stopRecognition();
+    speechCheck(`開始できませんでした：${error.name || "不明"}`);
+    offerListen("ボタンを おしてから「はあ」と いってね。");
+  }
+}
+
+// ── 表情判定 ──
 
 function faceMetrics(points, w, h) {
   const ax = points[33].x * w;
@@ -171,18 +359,14 @@ function faceMetrics(points, w, h) {
   function xy(i) {
     const x = points[i].x * w - ax;
     const y = points[i].y * h - ay;
-    return [
-      (x * ux + y * uy) / scale,
-      (-x * uy + y * ux) / scale
-    ];
+    return [(x * ux + y * uy) / scale, (-x * uy + y * ux) / scale];
   }
 
   const y = i => xy(i)[1];
 
   function eye(a, b, c, d, e, f) {
     const span = Math.max(Math.abs(xy(a)[0] - xy(b)[0]), 0.01);
-    return (Math.abs(y(c) - y(d)) + Math.abs(y(e) - y(f))) /
-      (2 * span);
+    return (Math.abs(y(c) - y(d)) + Math.abs(y(e) - y(f))) / (2 * span);
   }
 
   const left = eye(33, 133, 160, 144, 158, 153);
@@ -193,12 +377,9 @@ function faceMetrics(points, w, h) {
   ) / 2;
 
   return [
-    y(2) - y(61),
-    y(2) - y(291),
+    y(2) - y(61), y(2) - y(291),
     Math.abs(xy(291)[0] - xy(61)[0]),
-    left,
-    right,
-    brow
+    left, right, brow
   ];
 }
 
@@ -236,14 +417,11 @@ function faceMatches(task, current, base) {
          (brow - bbrow >= 0.017 && Math.min(lr, rr) >= 0.80);
 }
 
-// ── お題と表情の進行 ──
-
 function showQuestion(release) {
   state = "play";
   needRelease = release;
   recent = [];
-  holdAt = null;
-  previousAt = null;
+  holdAt = previousAt = null;
   speechCheck("");
 
   const task = TASKS[order[index]];
@@ -252,11 +430,31 @@ function showQuestion(release) {
   $("hint").innerHTML = task.hint;
   setWord("はあ");
   meter.value = 0;
-  setStatus(
-    release
-      ? "いちど ふつうの かおに もどそう"
-      : "おだいの かおを つくろう"
-  );
+  setStatus(release ? "いちど ふつうの かおに もどそう" : "おだいの かおを つくろう");
+}
+
+function enterRed() {
+  state = "red";
+  voiceAt = lastVoiceFrame = null;
+  setWord("はあ", "red");
+  meter.value = 1;
+  $("hint").textContent = "かおは ゆるめて OK";
+
+  if (IS_IPAD) {
+    // すでに準備したマイクを使う。ここでは起動も文字認識も待たない。
+    speechCheck("iPad 即時判定モード");
+    if (audio.state === "running") {
+      setStatus("いま！「はあ」と いってね");
+    } else {
+      offerListen("ボタンを おして、マイクを はじめてね");
+    }
+  } else {
+    setStatus("マイクを じゅんび中…");
+    const token = session;
+    requestAnimationFrame(() => {
+      if (session === token && state === "red") startRecognition();
+    });
+  }
 }
 
 function processFace(raw, now) {
@@ -268,25 +466,22 @@ function processFace(raw, now) {
       neutralAt = null;
       samples = [];
     }
-
     if (!raw) {
       setWord("–");
       meter.value = 0;
       setStatus("かおを カメラに むけてね");
       return;
     }
-
     if (neutralAt === null) neutralAt = now;
     samples.push(raw);
-
     const elapsed = now - neutralAt;
+
     if (elapsed >= BASELINE_MS && samples.length >= 8) {
       baseline = medianMetrics(samples);
       samples = [];
       showQuestion(false);
       return;
     }
-
     setWord(String(Math.max(1, Math.ceil((BASELINE_MS - elapsed) / 1000))));
     meter.value = Math.min(1, elapsed / BASELINE_MS);
     setStatus("そのまま カメラを みてね");
@@ -294,13 +489,11 @@ function processFace(raw, now) {
   }
 
   if (state !== "play") return;
-
   if (!raw || !fresh) {
     recent = [];
     holdAt = null;
     meter.value = 0;
   }
-
   if (!raw) {
     setStatus("かおを カメラに むけてね");
     return;
@@ -308,19 +501,13 @@ function processFace(raw, now) {
 
   recent.push(raw);
   if (recent.length > 3) recent.shift();
-
   const match = faceMatches(order[index], medianMetrics(recent), baseline);
 
   if (needRelease) {
     if (!match) needRelease = false;
-    setStatus(
-      needRelease
-        ? "いちど ふつうの かおに もどそう"
-        : "おだいの かおを つくろう"
-    );
+    setStatus(needRelease ? "いちど ふつうの かおに もどそう" : "おだいの かおを つくろう");
     return;
   }
-
   if (!match) {
     holdAt = null;
     meter.value = 0;
@@ -331,149 +518,14 @@ function processFace(raw, now) {
   if (holdAt === null) holdAt = now;
   meter.value = Math.min(1, (now - holdAt) / HOLD_MS);
   setStatus("そのかおを キープ！");
-
   if (now - holdAt >= HOLD_MS) enterRed();
 }
 
-function enterRed() {
-  state = "red";
-  setWord("はあ", "red");
-  meter.value = 1;
-  $("hint").textContent = "かおは ゆるめて OK";
-  setStatus("マイクを じゅんび中…");
-
-  const token = session;
-  requestAnimationFrame(() => requestAnimationFrame(() => {
-    if (session === token && state === "red" && !recognition) {
-      startListening();
-    }
-  }));
-}
-
-// ── 音声判定：「はあ」に近い聞こえ方なら正解 ──
-
-function isHaa(text) {
-  const kana = text
-    .normalize("NFKC")
-    // 「ハ」「ア」などのカタカナをひらがなにする。
-    .replace(/[ァ-ヶ]/g, c =>
-      String.fromCharCode(c.charCodeAt(0) - 0x60)
-    )
-    // 空白や句読点は判定に含めない。
-    .replace(/[\s、。,.!?！？・…]+/g, "")
-    // 「は」や「はは」が漢字に変換された場合も受け入れる。
-    .replace(/[歯葉刃]/g, "は")
-    .replace(/母/g, "はは");
-
-  // 「は」「はは」「はあ」「はぁ」「はー」「はあっ」など。
-  return /^は[はあぁー〜～~っ]*$/.test(kana);
-}
-
-function offerListen(message) {
-  setStatus(message);
-  listenButton.textContent = "マイクを はじめる";
-  listenButton.hidden = false;
-}
-
-function startListening() {
-  if (state !== "red") return;
-  stopRecognition();
-  speechCheck("聞き取りの開始待ち");
-
-  const token = session;
-  let rec;
-  let lastHeard = "";
-
-  const current = () =>
-    token === session && state === "red" && recognition === rec;
-
-  try {
-    rec = new SpeechRecognition();
-    recognition = rec;
-    rec.lang = "ja-JP";
-    rec.continuous = false;
-
-    // 話し終わって文字が確定する前の候補も受け取る。
-    rec.interimResults = true;
-    rec.maxAlternatives = 3;
-
-    rec.onstart = () => {
-      if (!current()) return;
-      setStatus("いま！「はあ」と いってね");
-      speechCheck("聞き取り中");
-    };
-
-    rec.onresult = event => {
-      if (!current()) return;
-
-      for (let i = event.resultIndex; i < event.results.length; i++) {
-        const result = event.results[i];
-
-        // 途中結果でも、一つでも候補が合えばすぐ正解。
-        for (let j = 0; j < result.length; j++) {
-          const text = result[j].transcript || "";
-          if (j === 0 && text) lastHeard = text;
-
-          if (isHaa(text)) {
-            correct();
-            return;
-          }
-        }
-      }
-
-      if (lastHeard) speechCheck(`聞こえたことば：「${lastHeard}」`);
-    };
-
-    rec.onerror = event => {
-      if (!current()) return;
-      const reason = event.error;
-      stopRecognition();
-      speechCheck(`エラー：${reason}`);
-
-      if (reason === "not-allowed" || reason === "service-not-allowed") {
-        offerListen("マイクの許可を確認して、ボタンを おしてね。");
-      } else if (reason === "network") {
-        offerListen("音声認識につながりません。通信を確認して、もういちど。");
-      } else {
-        offerListen("ききとれなかったよ。ボタンを おして、もういちど。");
-      }
-    };
-
-    rec.onend = () => {
-      if (!current()) return;
-      recognition = null;
-      speechCheck(
-        lastHeard
-          ? `聞こえたことば：「${lastHeard}」`
-          : "文字が返らずに終了"
-      );
-      offerListen("ききとれなかったよ。ボタンを おして、もういちど。");
-    };
-
-    rec.start();
-  } catch (error) {
-    console.warn(error);
-    stopRecognition();
-    speechCheck(`開始できませんでした：${error.name || "不明"}`);
-    offerListen("ボタンを おしてから「はあ」と いってね。");
-  }
-}
-
-// ── 正解音と紙吹雪 ──
-
-function unlockSound() {
-  try {
-    const Audio = window.AudioContext || window.webkitAudioContext;
-    if (!Audio) return;
-    if (!audio) audio = new Audio();
-    audio.resume().catch(() => {});
-  } catch (_) {}
-}
+// ── 正解音・紙吹雪 ──
 
 function playNotes(notes) {
   if (!audio || audio.state !== "running") return;
   let when = audio.currentTime;
-
   for (const [hz, duration] of notes) {
     const tone = audio.createOscillator();
     const gain = audio.createGain();
@@ -498,8 +550,6 @@ function throwConfetti(count) {
   const w = canvas.width = window.innerWidth;
   const h = canvas.height = window.innerHeight;
   const colors = ["#f65597", "#4fbde5", "#ffca41", "#5ecd8f", "#ac7ef2"];
-
-  // 最初の描画から紙吹雪が見えるように、一部を画面内に置く。
   const bits = Array.from({ length: count }, (_, i) => ({
     x: Math.random() * w,
     y: (Math.random() * 0.55 - 0.15) * h,
@@ -513,42 +563,31 @@ function throwConfetti(count) {
     const t = (now - start) / 1000;
     ctx.clearRect(0, 0, w, h);
     if (t >= 2.1) return;
-
     for (const bit of bits) {
       ctx.fillStyle = bit.color;
-      ctx.fillRect(
-        bit.x + bit.vx * t,
-        bit.y + bit.vy * t + 85 * t * t,
-        8, 11
-      );
+      ctx.fillRect(bit.x + bit.vx * t, bit.y + bit.vy * t + 85 * t * t, 8, 11);
     }
     confettiId = requestAnimationFrame(draw);
   }
-
   draw(start);
 }
 
 function correct() {
-  // 複数の認識結果が届いても、正解は1回だけ。
   if (state !== "red") return;
-  state = "correct";
-
+  state = "correct"; // 正解音をマイクが拾っても二重正解にしない。
   stopRecognition();
   speechCheck("");
   setWord("はあ", "correct");
   setStatus("ピンポン！ せいかい！");
-
   playNotes([[659, 0.12], [880, 0.14], [1047, 0.32]]);
   throwConfetti(120);
 
   resultTimer = setTimeout(() => {
     index++;
-
     if (index < order.length) {
       showQuestion(true);
       return;
     }
-
     cleanup();
     state = "done";
     $("score").textContent = `${order.length} / ${order.length} CLEAR!`;
@@ -558,7 +597,7 @@ function correct() {
   }, RESULT_MS);
 }
 
-// ── カメラとゲーム開始 ──
+// ── カメラ・ゲーム開始 ──
 
 function scheduleFrame(token) {
   if (session === token) {
@@ -568,10 +607,8 @@ function scheduleFrame(token) {
 
 async function trackFrame(token) {
   if (session !== token) return;
-
   const now = performance.now();
-  const changed =
-    video.readyState >= 2 && video.currentTime !== lastVideoTime;
+  const changed = video.readyState >= 2 && video.currentTime !== lastVideoTime;
 
   if (changed) {
     lastVideoTime = video.currentTime;
@@ -581,7 +618,6 @@ async function trackFrame(token) {
   if (state === "baseline" || state === "play") {
     if (!changed && now - videoAdvancedAt > MAX_GAP_MS) {
       processFace(null, now);
-
       if (now - videoAdvancedAt >= 12000) {
         fail("カメラ映像を取得できません。カメラの設定を確認してください。");
         return;
@@ -590,44 +626,43 @@ async function trackFrame(token) {
 
     if (changed) {
       const job = Promise.resolve().then(() => {
-        if (session === token && faceMesh) {
-          return faceMesh.send({ image: video });
-        }
+        if (session === token && mesh) return mesh.send({ image: video });
       });
-      detectionJob = job;
-
+      meshJob = job;
       try {
         await job;
       } catch (error) {
         console.warn(error);
-        if (session === token) {
-          fail("顔の判定を続けられませんでした。ページを開き直してください。");
-        }
+        if (session === token) fail("顔の判定を続けられませんでした。ページを開き直してください。");
         return;
       } finally {
-        if (detectionJob === job) detectionJob = null;
+        if (meshJob === job) meshJob = null;
       }
     }
   }
-
   scheduleFrame(token);
 }
 
 async function startGame() {
-  unlockSound();
   cleanup();
   const token = session;
+  // iPadでは、スタートボタンを押したタイミングで音声を有効にする。
+  unlockAudio();
 
   if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-    fail("カメラを使うには HTTPS のページを開いてください。");
+    fail("カメラを使うには HTTPS のゲーム画面を開いてください。");
     return;
   }
-  if (!SpeechRecognition) {
-    fail("このブラウザでは音声認識を使えません。iPadではSafariで開いてください。");
+  if (IS_IPAD && !audio) {
+    fail("マイクの音を判定する機能を使えません。Safariでゲームを開いてください。");
+    return;
+  }
+  if (!IS_IPAD && !SpeechAPI) {
+    fail("このブラウザでは音声認識を使えません。ChromeまたはSafariで開いてください。");
     return;
   }
   if (typeof window.FaceMesh !== "function") {
-    fail("顔を判定するライブラリを読み込めませんでした。通信を確認してください。");
+    fail("顔を判定する機能を読み込めませんでした。通信を確認してください。");
     return;
   }
 
@@ -638,60 +673,61 @@ async function startGame() {
   $("hint").textContent = "";
   setWord("–");
   meter.value = 0;
-  setStatus("カメラを つないでいます");
+  setStatus(IS_IPAD ? "カメラと マイクを じゅんびしています" : "カメラを つないでいます");
 
   try {
-    // カメラは表情判定用。マイクは赤い画面で音声認識が使用する。
-    const cameraStream = await navigator.mediaDevices.getUserMedia({
+    const media = await navigator.mediaDevices.getUserMedia({
       video: {
         facingMode: "user",
         width: { ideal: 640 },
         height: { ideal: 480 }
       },
-      audio: false
+      audio: IS_IPAD
+        ? { echoCancellation: true, noiseSuppression: true }
+        : false
     });
 
     if (token !== session) {
-      cameraStream.getTracks().forEach(track => track.stop());
+      media.getTracks().forEach(track => track.stop());
       return;
     }
 
-    stream = cameraStream;
+    stream = media;
+    video.muted = true;
     video.srcObject = stream;
     await video.play();
     if (token !== session) return;
 
-    setStatus("かおの 判定を じゅんびしています");
+    if (IS_IPAD) {
+      prepareVolumeInput();
+      // 許可ダイアログのあと、音声が一時停止していれば再開を試す。
+      unlockAudio();
+    }
 
-    const mesh = new window.FaceMesh({
+    setStatus("かおの 判定を じゅんびしています");
+    const currentMesh = new window.FaceMesh({
       locateFile: file => FACE_ASSETS + file
     });
-    faceMesh = mesh;
-    mesh.setOptions({
+    mesh = currentMesh;
+    currentMesh.setOptions({
       maxNumFaces: 1,
       refineLandmarks: false,
       minDetectionConfidence: 0.55,
       minTrackingConfidence: 0.55
     });
-
-    mesh.onResults(result => {
-      if (token !== session || (state !== "baseline" && state !== "play")) {
-        return;
-      }
-
+    currentMesh.onResults(result => {
+      if (token !== session || (state !== "baseline" && state !== "play")) return;
       const points = result.multiFaceLandmarks?.[0];
-      const raw = points
-        ? faceMetrics(points, video.videoWidth, video.videoHeight)
-        : null;
+      const raw = points ? faceMetrics(points, video.videoWidth, video.videoHeight) : null;
       processFace(raw, performance.now());
     });
 
-    const init = Promise.resolve().then(() => mesh.initialize());
-    detectionJob = init;
+    const job = Promise.resolve().then(() => currentMesh.initialize());
+    meshJob = job;
     try {
-      await init;
+      await job;
     } finally {
-      if (detectionJob === init) detectionJob = null;
+      if (meshJob === job) meshJob = null;
     }
     if (token !== session) return;
 
@@ -707,14 +743,18 @@ async function startGame() {
     state = "baseline";
     $("prompt").textContent = "ふつうの かおで";
     setStatus("かおを カメラに むけてね");
+    if (IS_IPAD) {
+      voiceFrameId = requestAnimationFrame(t => monitorVolume(token, t));
+    }
     scheduleFrame(token);
   } catch (error) {
     if (token !== session) return;
     console.error(error);
+    const devices = IS_IPAD ? "カメラとマイク" : "カメラ";
     fail(
       error.name === "NotAllowedError"
-        ? "カメラを使えません。このサイトのカメラ設定を確認してください。"
-        : "カメラまたは顔の判定を準備できませんでした。通信とカメラの状態を確認してください。"
+        ? `${devices}を使えません。このサイトの許可設定を確認してください。`
+        : `${devices}または顔の判定を準備できませんでした。通信と端末の状態を確認してください。`
     );
   }
 }
@@ -727,8 +767,13 @@ $("back").addEventListener("click", goTitle);
 $("again").addEventListener("click", goTitle);
 
 listenButton.addEventListener("click", () => {
-  unlockSound();
-  startListening();
+  if (state !== "red") return;
+  if (IS_IPAD) {
+    unlockAudio();
+  } else {
+    unlockAudio();
+    startRecognition();
+  }
 });
 
 window.addEventListener("pagehide", () => {
